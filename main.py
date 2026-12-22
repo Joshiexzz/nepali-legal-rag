@@ -1,3 +1,8 @@
+# Load these two first. On Windows with Python 3.14, Python crashed at startup
+# (error 0xc0000374) when they were loaded after the machine learning packages.
+import zoneinfo
+import pandas
+
 import os
 from src.data_pipeline.data_cleaner import LegalDataCleaner
 from src.data_pipeline.chunker import HierarchicalLegalChunker
@@ -35,7 +40,7 @@ def main():
             break
             
         print("\nSearching Nepali Precedents...")
-        contexts = retriever.retrieve(query, top_k=3)
+        contexts = retriever.retrieve(query, top_k=3, keywords=generator.nepali_keywords(query))
         
         if not contexts:
             print("No relevant precedents found.")

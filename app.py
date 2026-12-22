@@ -1,3 +1,8 @@
+# Load these two first. On Windows with Python 3.14, Python crashed at startup
+# (error 0xc0000374) when they were loaded after the machine learning packages.
+import zoneinfo
+import pandas
+
 import streamlit as st
 import os
 from dotenv import load_dotenv
@@ -62,7 +67,7 @@ if st.button("🔎 Search & Generate Brief", type="primary"):
     else:
         # Step 1: Retrieval
         with st.spinner("Searching Nepali precedents in Qdrant & BM25..."):
-            contexts = retriever.retrieve(query, top_k=3)
+            contexts = retriever.retrieve(query, top_k=3, keywords=generator.nepali_keywords(query))
         
         if not contexts:
             st.error("No relevant precedents found in vector database.")
