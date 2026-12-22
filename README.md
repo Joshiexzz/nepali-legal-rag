@@ -4,8 +4,6 @@ Ask a legal question in English and get a short research brief based on judgment
 
 RAG stands for retrieval augmented generation: the program first finds the relevant text, then a language model writes an answer from that text only.
 
-![A question in English and the first matching passage in Nepali](screenshot.png)
-
 ## Why it is useful
 
 Nepali judgments are long, and a keyword search in English finds nothing in them. This project searches by meaning, so an English question can match a Nepali passage. It also searches for the exact Nepali legal terms.
@@ -133,7 +131,6 @@ nepali-legal-rag/
 ├── test_key.py                   checks the Gemini API key
 ├── requirements.txt
 ├── .gitignore
-├── screenshot.png
 └── src/
     ├── data_pipeline/
     │   ├── data_cleaner.py       cleans the judgments
