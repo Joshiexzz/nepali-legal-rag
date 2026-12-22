@@ -1,0 +1,12 @@
+# Secret keys
+.env
+
+# Judgments and the search index (several GB)
+data/
+sample_for_claude/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
