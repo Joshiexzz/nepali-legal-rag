@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import numpy as np
 from typing import List, Dict, Any
 from tqdm import tqdm
@@ -12,6 +13,15 @@ from config import CHUNKS_OUTPUT_PATH, EMBEDDING_MODEL_NAME, COLLECTION_NAME, QD
 # Checkpoint file path
 CHECKPOINT_PATH = os.path.join(os.path.dirname(CHUNKS_OUTPUT_PATH), "indexing_checkpoint.json")
 
+# How many small chunks each search returns before the two lists are combined
+CANDIDATES = 20
+# Standard constant for reciprocal rank fusion
+RRF_K = 60
+
+def tokenize(text: str) -> List[str]:
+    """Splits text into lowercase words, without punctuation such as । and ,"""
+    return re.findall(r"[\w\u0900-\u0963\u0966-\u097F]+", text.lower())
+
 class CrossLingualRetriever:
     def __init__(self):
         print("Loading Cross-Lingual Embedding Model...")
@@ -20,6 +30,7 @@ class CrossLingualRetriever:
         self.collection_name = COLLECTION_NAME
         self.bm25 = None
         self.chunk_metadata = []
+        self.parents = {}  # parent_id -> metadata of that large chunk
         
     def setup_databases(self):
         collections = [c.name for c in self.qdrant.get_collections().collections]
@@ -35,6 +46,7 @@ class CrossLingualRetriever:
             
         # Call indexing which automatically handles new indexing or resuming checkpoints
         self._index_data()
+        self.parents = {meta["parent_id"]: meta for meta in self.chunk_metadata}
 
     def _index_data(self):
         print("Indexing into Qdrant & BM25...")
@@ -70,7 +82,7 @@ class CrossLingualRetriever:
             for line in lines[:start_line_idx]:
                 parent_data = json.loads(line)
                 for child in parent_data["children"]:
-                    corpus_tokens.append(child["text"].split())
+                    corpus_tokens.append(tokenize(child["text"]))
                     self.chunk_metadata.append({
                         "case_id": parent_data["case_id"],
                         "parent_id": parent_data["parent_id"],
@@ -96,7 +108,7 @@ class CrossLingualRetriever:
                 parent_data = json.loads(line)
                 
                 for child in parent_data["children"]:
-                    corpus_tokens.append(child["text"].split())
+                    corpus_tokens.append(tokenize(child["text"]))
                     self.chunk_metadata.append({
                         "case_id": parent_data["case_id"],
                         "parent_id": parent_data["parent_id"],
@@ -146,7 +158,22 @@ class CrossLingualRetriever:
         self.bm25 = BM25Okapi(corpus_tokens)
         print("✅ Indexing Complete.")
 
-    def retrieve(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
+    def _passage_text(self, parent_id: str) -> str:
+        """Returns the text of a large chunk without the cut words at its ends.
+
+        Chunks are cut by number of characters, so they can start or end in the
+        middle of a word. "…" shows that the judgment goes on there.
+        """
+        text = self.parents[parent_id]["parent_text"]
+        case_id, number = parent_id.rsplit("_P", 1)
+        if int(number) > 0:
+            text = "… " + text.split(maxsplit=1)[-1]
+        if f"{case_id}_P{int(number) + 1}" in self.parents:
+            text = text.rsplit(maxsplit=1)[0] + " …"
+        return text
+
+    def _dense_search(self, query: str) -> List[str]:
+        """Searches by meaning. Returns parent ids, best first."""
         query_vector = self.embed_model.encode(f"query: {query}").tolist()
         
         # Support both newer (1.10+) and older qdrant-client API versions
@@ -154,27 +181,51 @@ class CrossLingualRetriever:
             response = self.qdrant.query_points(
                 collection_name=self.collection_name,
                 query=query_vector,
-                limit=top_k
+                limit=CANDIDATES
             )
-            dense_results = response.points
+            hits = response.points
         else:
-            dense_results = self.qdrant.search(
+            hits = self.qdrant.search(
                 collection_name=self.collection_name,
                 query_vector=query_vector,
-                limit=top_k
+                limit=CANDIDATES
             )
         
-        unique_parents = {}
-        for hit in dense_results:
-            idx = hit.id - 1
-            if idx < len(self.chunk_metadata):
-                meta = self.chunk_metadata[idx]
-                if meta["parent_id"] not in unique_parents:
-                    unique_parents[meta["parent_id"]] = {
-                        "case_id": meta["case_id"],
-                        "year": meta["metadata"]["bs_year"],
-                        "bench": meta["metadata"]["bench_type"],
-                        "text": meta["parent_text"]
-                    }
-                
-        return list(unique_parents.values())[:top_k]
+        # Each point stores the id of its own parent. Point numbers can't be used
+        # for this, because they shift when indexing is stopped and resumed.
+        parent_ids = [hit.payload["parent_id"] for hit in hits]
+        return list(dict.fromkeys(p for p in parent_ids if p in self.parents))
+
+    def _keyword_search(self, text: str) -> List[str]:
+        """Searches by exact Nepali words with BM25. Returns parent ids, best first."""
+        # English words are skipped, because they only match Nepali text by accident
+        tokens = [t for t in tokenize(text) if re.search(r"[\u0900-\u097F]", t)]
+        if not tokens or self.bm25 is None:
+            return []
+        scores = self.bm25.get_scores(tokens)
+        best = np.argsort(scores)[::-1][:CANDIDATES]
+        parent_ids = [self.chunk_metadata[i]["parent_id"] for i in best if scores[i] > 0]
+        return list(dict.fromkeys(parent_ids))
+
+    def retrieve(self, query: str, top_k: int = 3, keywords: str = "") -> List[Dict[str, Any]]:
+        """Finds the best large chunks for a question.
+
+        The judgments are in Nepali, so an English question shares almost no words
+        with them. `keywords` holds Nepali search words for the BM25 search.
+        """
+        rankings = [self._dense_search(query), self._keyword_search(f"{query} {keywords}")]
+        
+        # Reciprocal rank fusion: a chunk scores higher the nearer it is to the top
+        # of each list, and chunks found by both searches add up both scores.
+        scores = {}
+        for ranking in rankings:
+            for rank, parent_id in enumerate(ranking, 1):
+                scores[parent_id] = scores.get(parent_id, 0) + 1 / (RRF_K + rank)
+        best = sorted(scores, key=scores.get, reverse=True)[:top_k]
+        
+        return [{
+            "case_id": self.parents[p]["case_id"],
+            "year": self.parents[p]["metadata"]["bs_year"],
+            "bench": self.parents[p]["metadata"]["bench_type"],
+            "text": self._passage_text(p)
+        } for p in best]
